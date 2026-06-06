@@ -20,10 +20,25 @@ class ARM7TDMI extends Module {
     val FIQ = Input(Bool())
     /// **Active-High** interrupt request
     val IRQ = Input(Bool())
+
+    /// Save/restore: indexed 32-bit access to the full machine state (56 words).
+    val state = new StatePort
+    /// Request the CPU to halt at the next safe (instruction-boundary) point.
+    val saveReq = Input(Bool())
+    /// High (and held) once the CPU is frozen at a safe point for save/restore.
+    val safe = Output(Bool())
   })
   val logger = Logger("cpu", enable = io.enable)
 
-  val enable = io.enable && io.mem.CLKEN
+  // Save/restore handshake: when saveReq is asserted, run until the next
+  // instruction boundary (with the multiplier idle), then freeze by gating
+  // `enable` low and hold `safe`. While frozen, all `when(enable)` updates stop;
+  // the host reads/writes state over `io.state`. Deasserting saveReq resumes from
+  // exactly the frozen cycle. The host must also snapshot external memory so the
+  // pending instruction prefetch re-presents identically on resume.
+  // `freeze` is driven below, once controlUnit and multiplier are instantiated.
+  val freeze = Wire(Bool())
+  val enable = io.enable && io.mem.CLKEN && !freeze
 
   ////////////////////////////////// Busses and Registers //////////////////////////////////
   val memAddrReg = Reg(UInt(32.W))
@@ -310,6 +325,78 @@ class ARM7TDMI extends Module {
   io.mem.SEQ := control.memSequential
   io.mem.LOCK := control.memLock
   io.mem.PROT := control.memProt
+
+  ///////////////////////////////////// Save / Restore /////////////////////////////////////
+  // Drive the handshake now that controlUnit and multiplier exist. Once a safe
+  // point is reached it is *latched* (`halted`): subsequent state writes during a
+  // restore change control state (and thus `atSafePoint`), but the CPU must stay
+  // frozen until the host releases `saveReq`.
+  val atSafePoint = controlUnit.io.atBoundary && multiplier.io.done
+  val halted = RegInit(false.B)
+  when (io.saveReq && atSafePoint) { halted := true.B }
+  when (!io.saveReq) { halted := false.B }
+  freeze := io.saveReq && (halted || atSafePoint)
+  io.safe := freeze
+
+  // Route the shared 32-bit state port. Global word map:
+  //   0..30 registers, 31 cpsr, 32..36 spsr, 37 memAddrReg, 38 memReadDataReg,
+  //   39 {lastMemReadWidth, currentMemReadWidth, lastMemReadAlign},
+  //   40..44 Decoder, 45..49 Control, 50..54 Multiplier, 55 Shifter.
+  for ((unit, base, end) <- Seq(
+    (decodeUnit.io.state, 40, 45), (controlUnit.io.state, 45, 50),
+    (multiplier.io.state, 50, 55), (shifter.io.state, 55, 56),
+  )) {
+    unit.address := io.state.address - base.U
+    unit.writeData := io.state.writeData
+    unit.writeEnable := io.state.writeEnable && io.state.address >= base.U && io.state.address < end.U
+  }
+
+  // Read mux over the whole map.
+  io.state.readData := 0.U
+  when (io.state.address < 31.U) {
+    io.state.readData := registers(io.state.address)
+  } .elsewhen (io.state.address === 31.U) {
+    io.state.readData := cpsr.asUInt
+  } .elsewhen (io.state.address < 37.U) {
+    io.state.readData := spsrVec(io.state.address - 32.U).asUInt
+  } .elsewhen (io.state.address === 37.U) {
+    io.state.readData := memAddrReg
+  } .elsewhen (io.state.address === 38.U) {
+    io.state.readData := memReadDataReg
+  } .elsewhen (io.state.address === 39.U) {
+    io.state.readData := Cat(lastMemReadWidth.asUInt.pad(2), currentMemReadWidth.asUInt.pad(2), lastMemReadAlign)
+  } .elsewhen (io.state.address < 45.U) {
+    io.state.readData := decodeUnit.io.state.readData
+  } .elsewhen (io.state.address < 50.U) {
+    io.state.readData := controlUnit.io.state.readData
+  } .elsewhen (io.state.address < 55.U) {
+    io.state.readData := multiplier.io.state.readData
+  } .otherwise {
+    io.state.readData := shifter.io.state.readData
+  }
+
+  // Write the top-level registers (submodules handle their own words). Gated only
+  // by writeEnable (independent of `enable`); placed after every when(enable)
+  // block so it wins while the CPU is frozen.
+  when (io.state.writeEnable) {
+    suppressEnumCastWarning {
+      when (io.state.address < 31.U) {
+        registers(io.state.address) := io.state.writeData
+      } .elsewhen (io.state.address === 31.U) {
+        cpsr := io.state.writeData.asTypeOf(new ProgramStatusRegister)
+      } .elsewhen (io.state.address < 37.U) {
+        spsrVec(io.state.address - 32.U) := io.state.writeData.asTypeOf(new ProgramStatusRegister)
+      } .elsewhen (io.state.address === 37.U) {
+        memAddrReg := io.state.writeData
+      } .elsewhen (io.state.address === 38.U) {
+        memReadDataReg := io.state.writeData
+      } .elsewhen (io.state.address === 39.U) {
+        lastMemReadAlign := io.state.writeData(1, 0)
+        currentMemReadWidth := io.state.writeData(3, 2).asTypeOf(BusAccessWidth())
+        lastMemReadWidth := io.state.writeData(5, 4).asTypeOf(BusAccessWidth())
+      }
+    }
+  }
 
   ////////////////////////////////////////// Debug /////////////////////////////////////////
   io.debug.registers := VecInit(

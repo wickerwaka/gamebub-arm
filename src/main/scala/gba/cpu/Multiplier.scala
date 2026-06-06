@@ -21,6 +21,12 @@ class Multiplier extends Module {
     val done = Output(Bool())
     val outFlagZ = Output(Bool())
     val outFlagN = Output(Bool())
+
+    /// Save/restore state port. Local words:
+    ///   0: accumulator[31:0]  1: accumulator[63:32]
+    ///   2: output[31:0]       3: output[63:32]
+    ///   4: counter
+    val state = new StatePort
   })
 
   val accumulator = Reg(UInt(64.W))
@@ -56,6 +62,25 @@ class Multiplier extends Module {
     }
     when (counter > 0.U) {
       counter := counter - 1.U
+    }
+  }
+
+  // Save/restore: 64-bit registers are read/written 32 bits at a time via
+  // read-modify-write. Placed after the enable block so it wins while frozen.
+  io.state.readData := MuxLookup(io.state.address, 0.U)(Seq(
+    0.U -> accumulator(31, 0),
+    1.U -> accumulator(63, 32),
+    2.U -> output(31, 0),
+    3.U -> output(63, 32),
+    4.U -> counter,
+  ))
+  when (io.state.writeEnable) {
+    switch (io.state.address) {
+      is (0.U) { accumulator := Cat(accumulator(63, 32), io.state.writeData) }
+      is (1.U) { accumulator := Cat(io.state.writeData, accumulator(31, 0)) }
+      is (2.U) { output := Cat(output(63, 32), io.state.writeData) }
+      is (3.U) { output := Cat(io.state.writeData, output(31, 0)) }
+      is (4.U) { counter := io.state.writeData(1, 0) }
     }
   }
 

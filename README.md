@@ -94,6 +94,37 @@ registers and the CPSR.
 
 To use the core, attach a memory controller that speaks this protocol.
 
+## Save / restore (state snapshots)
+
+The core can snapshot and restore its **complete machine state** — all
+architectural registers (banked R0–R15, CPSR, the SPSR banks) *and* the
+microarchitectural state (prefetch pipeline, control FSM, multiplier, shifter,
+and memory latches) — over a simple indexed 32-bit port, so execution can be
+frozen and resumed bit-exactly.
+
+| Signal | Dir | Description |
+| --- | --- | --- |
+| `saveReq` | in | Request a halt at the next safe point |
+| `safe` | out | High (held) once frozen at a safe point |
+| `state.address[5:0]` | in | Selects one of the 56 state words |
+| `state.readData[31:0]` | out | The addressed word (combinational) |
+| `state.writeData[31:0]` | in | Word to write |
+| `state.writeEnable` | in | Write `writeData` into the addressed word |
+
+Protocol:
+
+1. **Halt** — assert `saveReq`. The core runs to the next instruction boundary
+   (where no multi-cycle access is in flight), freezes itself, and asserts `safe`.
+2. **Save** — while `safe` is high, read all 56 words by driving `state.address`
+   and sampling `state.readData`.
+3. **Restore** — while `safe` is high, write each word with `state.address` +
+   `state.writeData` + `state.writeEnable` (one clock per word).
+4. **Resume** — deassert `saveReq`; the core continues from the (restored) state.
+
+The host is responsible for snapshotting external memory alongside the CPU: the
+core freezes at a fresh instruction prefetch, which must re-present identically on
+resume.
+
 ## License
 
 GPL-3.0-only. This core is a derivative of the Game Bub FPGA source, which is

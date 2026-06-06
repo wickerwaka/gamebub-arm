@@ -103,6 +103,11 @@ class Decoder extends Module {
 
     /// Decoded instruction
     val decoded = Output(new DecodedInstruction)
+
+    /// Save/restore state port. Local words:
+    ///   0: fetchReg   1: fetchAddrReg   2: decodeReg   3: decodeAddrReg
+    ///   4: {decodeRegValid[2], fetchRegValid[1], isNewFetch[0]}
+    val state = new StatePort
   })
 
   // TODO handle CLOCKEN (bus cycle stretching)
@@ -142,6 +147,29 @@ class Decoder extends Module {
   when (io.enable && io.flushPipeline) {
     fetchRegValid := false.B
     decodeRegValid := false.B
+  }
+
+  // Save/restore: all pipeline registers are single-word. Placed after the
+  // enable-gated blocks above so the write path wins while the CPU is frozen.
+  io.state.readData := MuxLookup(io.state.address, 0.U)(Seq(
+    0.U -> fetchReg,
+    1.U -> fetchAddrReg,
+    2.U -> decodeReg,
+    3.U -> decodeAddrReg,
+    4.U -> Cat(decodeRegValid, fetchRegValid, isNewFetch),
+  ))
+  when (io.state.writeEnable) {
+    switch (io.state.address) {
+      is (0.U) { fetchReg := io.state.writeData }
+      is (1.U) { fetchAddrReg := io.state.writeData }
+      is (2.U) { decodeReg := io.state.writeData }
+      is (3.U) { decodeAddrReg := io.state.writeData }
+      is (4.U) {
+        isNewFetch := io.state.writeData(0)
+        fetchRegValid := io.state.writeData(1)
+        decodeRegValid := io.state.writeData(2)
+      }
+    }
   }
 
   val out = io.decoded

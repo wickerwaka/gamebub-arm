@@ -106,6 +106,56 @@ class ARM7TDMISpec extends AnyFunSuite {
     def cpsr_flags(): Int = {
       (cpsr() >> 28) & 0xF
     }
+
+    /// Number of 32-bit words in the full machine-state snapshot.
+    val stateWords = 56
+
+    /// Drive saveReq and run until the CPU reports it is frozen at a safe point.
+    private def haltAtSafePoint(): Unit = {
+      dut.io.saveReq.poke(true)
+      var guard = 0
+      while (!dut.io.safe.peek().litToBoolean) {
+        step()
+        guard += 1
+        require(guard < 1000, "CPU never reached a safe save point")
+      }
+    }
+
+    /// Snapshot the full CPU state (56 words) plus a copy of memory. The CPU is
+    /// left frozen at a safe point (saveReq still asserted); call `resume()` or
+    /// `restoreState(...)` afterwards.
+    def saveState(): (Array[BigInt], Array[Int]) = {
+      haltAtSafePoint()
+      val words = Array.tabulate(stateWords) { i =>
+        dut.io.state.address.poke(i)
+        dut.io.state.readData.peek().litValue
+      }
+      dut.io.state.address.poke(0)
+      (words, mem.clone())
+    }
+
+    /// Restore a previously saved snapshot (CPU state + memory), then leave the
+    /// CPU frozen at a safe point (saveReq asserted). Call `resume()` to continue.
+    def restoreState(words: Array[BigInt], memImage: Array[Int]): Unit = {
+      haltAtSafePoint()
+      for (i <- 0 until stateWords) {
+        dut.io.state.address.poke(i)
+        dut.io.state.writeData.poke(words(i).toInt)
+        dut.io.state.writeEnable.poke(true)
+        dut.clock.step() // commit this word (CPU stays frozen via latched halt)
+      }
+      dut.io.state.writeEnable.poke(false)
+      dut.io.state.address.poke(0)
+      memImage.copyToArray(mem)
+    }
+
+    /// Release the save/restore handshake and let the CPU run again.
+    def resume(): Unit = {
+      dut.io.saveReq.poke(false)
+    }
+
+    /// The 16 visible registers plus CPSR, as a comparable snapshot.
+    def regTrace(): Vector[Int] = (0 to 15).map(reg).toVector :+ cpsr()
   }
 
   test("reset") {
@@ -1089,6 +1139,60 @@ class ARM7TDMISpec extends AnyFunSuite {
       assert(testMultiply(0xE0A43291, cycles = 5, r1 = 0x01020304, r2 = 0xc0d0, r4 = 0x11111111, r3 = 0x22222222) == (0x111111d3, 0x76079562))
       assert(testMultiply(0xE0A43291, cycles = 6, r1 = 0x01020304, r2 = 0xb0c0d0, r4 = 0x11111111, r3 = 0x22222222) == (0x1111c335, 0x88c79562))
       assert(testMultiply(0xE0A43291, cycles = 7, r1 = 0x01020304, r2 = 0xa0b0c0d0, r4 = 0x11111111, r3 = 0x22222222) == (0x11b30518, 0x08c79562))
+    }
+  }
+
+  // A small register-only program (no stores) so memory stays constant across
+  // save/restore replay. Loops forever so it can run for arbitrarily many cycles.
+  private val replayProgram = Array(
+    0xe3a00001, // 0x0000: mov r0, #1
+    0xe2800001, // 0x0004: add r0, r0, #1
+    0xe0811000, // 0x0008: add r1, r1, r0
+    0xe2422001, // 0x000c: sub r2, r2, #1
+    0xeafffffb, // 0x0010: b 0x0004
+  )
+
+  test("save/restore: snapshot reads back immediately after restore") {
+    simulate(new ARM7TDMI) { dut =>
+      val cpu = new CpuHarness(dut)
+      cpu.copyMem(replayProgram)
+      cpu.reset()
+      cpu.step(12)
+
+      val (snap, memImg) = cpu.saveState()
+      val savedTrace = cpu.regTrace()
+      cpu.resume()
+
+      // Run forward, then restore; registers/CPSR must match the snapshot exactly
+      // (current mode is unchanged here, so debug.registers == raw registers).
+      cpu.step(7)
+      assert(cpu.regTrace() != savedTrace, "state should have advanced before restore")
+
+      cpu.restoreState(snap, memImg)
+      cpu.resume()
+      assert(cpu.regTrace() == savedTrace, "registers/CPSR not restored to snapshot")
+    }
+  }
+
+  test("save/restore: deterministic replay after restore") {
+    simulate(new ARM7TDMI) { dut =>
+      val cpu = new CpuHarness(dut)
+      cpu.copyMem(replayProgram)
+      cpu.reset()
+      cpu.step(9)
+
+      val (snap, memImg) = cpu.saveState()
+
+      // Record the register trace for M cycles after resuming from the snapshot.
+      cpu.resume()
+      val traceA = Vector.fill(20) { cpu.step(); cpu.regTrace() }
+
+      // Restore the same snapshot and replay; the trace must be identical.
+      cpu.restoreState(snap, memImg)
+      cpu.resume()
+      val traceB = Vector.fill(20) { cpu.step(); cpu.regTrace() }
+
+      assert(traceA == traceB, "execution diverged after restore")
     }
   }
 }

@@ -115,6 +115,14 @@ class Control extends Module {
     val fiq = Input(Bool())
     /// Active-high interrupt request
     val irq = Input(Bool())
+
+    /// High on cycles where the next instruction is dispatched (an instruction
+    /// boundary). Used by the top level to find a safe point to snapshot.
+    val atBoundary = Output(Bool())
+    /// Save/restore state port. Local words:
+    ///   0-3: instruction.asUInt (124b, low word first)
+    ///   4:   {entryThumb[8], counter[7:3], stage[2:0]}
+    val state = new StatePort
   })
   val logger = Logger("cpu", enable = io.enable)
   val control = io.signals
@@ -128,6 +136,9 @@ class Control extends Module {
   val nextStage = WireDefault(stage)
   val counter = Reg(UInt(5.W)) // Counter used for LDM/STM
   val nextCounter = WireDefault(counter)
+  // Latched Thumb state at exception entry. Declared here (rather than inside the
+  // exception handler) so the save/restore state port can read and write it.
+  val entryThumb = Reg(Bool())
   val dispatch = WireDefault(false.B)
   when (io.enable) {
     stage := nextStage
@@ -161,6 +172,33 @@ class Control extends Module {
       }
     }
   }
+  // An instruction boundary: the cycle on which the next instruction is dispatched.
+  io.atBoundary := dispatch
+
+  // Save/restore. `instruction` (124b) is read/written 32 bits at a time via
+  // read-modify-write, keeping it a typed Reg. Placed after the enable-gated
+  // block above so the write path wins while the CPU is frozen.
+  val instrPadded = instruction.asUInt.pad(128)
+  io.state.readData := MuxLookup(io.state.address, 0.U)(Seq(
+    0.U -> instrPadded(31, 0),
+    1.U -> instrPadded(63, 32),
+    2.U -> instrPadded(95, 64),
+    3.U -> instrPadded(127, 96),
+    4.U -> Cat(entryThumb, counter, stage),
+  ))
+  when (io.state.writeEnable) {
+    val w = io.state.writeData
+    suppressEnumCastWarning {
+      switch (io.state.address) {
+        is (0.U) { instruction := Cat(instrPadded(127, 32), w).asTypeOf(new DecodedInstruction) }
+        is (1.U) { instruction := Cat(instrPadded(127, 64), w, instrPadded(31, 0)).asTypeOf(new DecodedInstruction) }
+        is (2.U) { instruction := Cat(instrPadded(127, 96), w, instrPadded(63, 0)).asTypeOf(new DecodedInstruction) }
+        is (3.U) { instruction := Cat(w, instrPadded(95, 0)).asTypeOf(new DecodedInstruction) }
+        is (4.U) { stage := w(2, 0); counter := w(7, 3); entryThumb := w(8) }
+      }
+    }
+  }
+
   val execute = Control.evaluateCondition(instruction.condition, io.currentStatus.cond)
   val nextThumb = io.nextStatus.thumb
 
@@ -235,7 +273,6 @@ class Control extends Module {
           ExceptionKind.Irq -> CpuMode.Irq,
           ExceptionKind.Fiq -> CpuMode.Fiq,
         ))
-        val entryThumb = Reg(Bool())
 
         switch (stage) {
           is (0.U) {

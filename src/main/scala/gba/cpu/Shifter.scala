@@ -27,12 +27,22 @@ class Shifter extends Module {
     val latchShift = Input(Bool())
     /// Used for data processing with register shift. If set, uses the latched shift amount.
     val useLatchedShift = Input(Bool())
+
+    /// Save/restore state port (local word 0: latchedShift)
+    val state = new StatePort
   })
 
   // Shift latching for shift-by-register
   val latchedShift = Reg(UInt(8.W))
   when (io.latchShift) {
     latchedShift := io.in
+  }
+
+  // Save/restore: word 0 is latchedShift. The write path is independent of the
+  // latch above (the CPU is frozen during restore), and is placed last so it wins.
+  io.state.readData := latchedShift
+  when (io.state.writeEnable && io.state.address === 0.U) {
+    latchedShift := io.state.writeData(7, 0)
   }
   val operand = io.in
   val shiftAmount = Mux(io.useLatchedShift, latchedShift, io.shiftAmount)
