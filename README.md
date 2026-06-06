@@ -4,7 +4,7 @@ A standalone, synthesizable **ARM7TDMI-S** CPU core, written in
 [Chisel](https://github.com/chipsalliance/chisel) and packaged so it can be
 re-used in other designs as generated SystemVerilog.
 
-The core was extracted from the [Game Bub](https://www.crowdsupply.com/second-bedroom/game-bub)
+The core was extracted from the [Game Bub](https://github.com/elipsitz/gamebub)
 FPGA project (`fpga/src/main/scala/gba/cpu`), where it powers the Game Boy
 Advance emulation core. This repository contains only the CPU-relevant Chisel
 source, a generator that emits Verilog, and the CPU test suite — nothing
