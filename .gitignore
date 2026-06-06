@@ -5,6 +5,5 @@ project/project/
 .idea/
 .metals/
 .bloop/
-generated/
 *.fir
 *.anno.json
